@@ -61,13 +61,36 @@ export async function send(ports) {
 
 // One reading, sent to the app. Logged, not thrown: GitHub emails on every failed run, and a
 // hiccup at ChargePoint or the app shouldn't mean an email. The next reading tries again.
+// Returns "ok", "blocked" (ChargePoint said 403: it refuses this machine) or "failed".
 export async function checkOnce() {
   try {
     const ports = await readPorts();
     console.log(new Date().toISOString(), JSON.stringify(ports));
     console.log("app:", JSON.stringify(await send(ports)));
+    return "ok";
   } catch (e) {
     console.log(new Date().toISOString(), "failed:", e.message);
+    return /ChargePoint HTTP 403/.test(e.message) ? "blocked" : "failed";
+  }
+}
+
+// ChargePoint refuses some of GitHub's machines (by address). A run that lands on one gets 403
+// on every reading for its whole ~5¾ hours, the app's log goes stale (over 3 h without a
+// reading, it forgets when each car arrived) and every spot shows "in use since you opened the
+// app". So after BLOCKED_LIMIT 403s in a row this run stops and says so; the workflow then
+// starts a fresh run, on another machine.
+const BLOCKED_LIMIT = 3;
+let blockedRun = 0, readOk = false;
+function tally(result) {
+  if (result === "ok") readOk = true;
+  blockedRun = result === "blocked" ? blockedRun + 1 : 0;
+  return blockedRun >= BLOCKED_LIMIT;
+}
+async function reportBlocked() {
+  console.log(`ChargePoint refused ${BLOCKED_LIMIT} readings in a row from this machine; stopping so a fresh run can try another.`);
+  if (process.env.GITHUB_OUTPUT) {
+    const { appendFile } = await import("node:fs/promises");
+    await appendFile(process.env.GITHUB_OUTPUT, `blocked=1\nread_ok=${readOk ? 1 : 0}\n`);
   }
 }
 
@@ -80,11 +103,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const until = Date.now() + Number(process.env.CHECK_MINUTES || 0) * 60e3;
-  await checkOnce();
-  for (;;) {
+  let blocked = tally(await checkOnce());
+  while (!blocked) {
     const next = Math.floor((Date.now() - OFFSET) / EVERY) * EVERY + EVERY + OFFSET;
     if (next > until) break;
     await sleep(next - Date.now());
-    await checkOnce();
+    blocked = tally(await checkOnce());
   }
+  if (blocked) await reportBlocked();
 }

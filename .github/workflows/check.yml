@@ -6,12 +6,20 @@
 # stays up for ~5¾ hours reading every 5 minutes, then starts the next run itself. The hourly
 # schedule is only a backstop that restarts the chain if it ever breaks. The concurrency group
 # keeps it to one run at a time (an extra start just waits, or replaces the waiting one).
+#
+# ChargePoint refuses some of GitHub's machines. A run that lands on one stops after 3 refused
+# readings (~10 min) and starts a fresh run, which gets another machine. `retry` counts those
+# restarts; after 6 in a row with no good reading it waits for the hourly schedule instead.
 # To stop the checks: Actions → check → ⋯ → Disable workflow.
 name: check
 on:
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
+    inputs:
+      retry:
+        description: Restarts in a row after ChargePoint refused the machine (set by the job)
+        default: "0"
 permissions:
   contents: write   # only for the monthly keep-alive below
   id-token: write   # the app checks this run's signed token
@@ -28,6 +36,7 @@ jobs:
         run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: Read the ports every 5 minutes and send them to the app
+        id: read
         env:
           CHECK_MINUTES: "340"
         run: node check.mjs
@@ -37,9 +46,21 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          BLOCKED: ${{ steps.read.outputs.blocked }}
+          READ_OK: ${{ steps.read.outputs.read_ok }}
+          RETRY: ${{ inputs.retry || '0' }}
         run: |
-          if [ $(( $(date +%s) - STARTED )) -ge 1200 ]; then
-            gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main || gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main
+          next() { gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main -f retry="$1" || gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main -f retry="$1"; }
+          if [ "$BLOCKED" = "1" ]; then
+            if [ "$READ_OK" = "1" ]; then n=1; else n=$(( RETRY + 1 )); fi
+            if [ "$n" -le 6 ]; then
+              echo "ChargePoint refused this machine; starting a fresh run (restart $n of 6)."
+              next "$n"
+            else
+              echo "Refused on $RETRY fresh machines in a row; leaving the restart to the hourly schedule."
+            fi
+          elif [ $(( $(date +%s) - STARTED )) -ge 1200 ]; then
+            next 0
           else
             echo "Ran under 20 minutes; leaving the restart to the hourly schedule."
           fi
