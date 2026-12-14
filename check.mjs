@@ -61,13 +61,16 @@ export async function send(ports) {
 
 // One reading, sent to the app. Logged, not thrown: GitHub emails on every failed run, and a
 // hiccup at ChargePoint or the app shouldn't mean an email. The next reading tries again.
+// Returns "ok", "blocked" (ChargePoint refused this machine: HTTP 403) or "failed".
 export async function checkOnce() {
   try {
     const ports = await readPorts();
     console.log(new Date().toISOString(), JSON.stringify(ports));
     console.log("app:", JSON.stringify(await send(ports)));
+    return "ok";
   } catch (e) {
     console.log(new Date().toISOString(), "failed:", e.message);
+    return /ChargePoint HTTP 403/.test(e.message) ? "blocked" : "failed";
   }
 }
 
@@ -75,16 +78,28 @@ export async function checkOnce() {
 // "every 5 minutes" ran every 5–10 HOURS, so the app's log had long holes and every spot showed
 // "in use since you opened the app"). So one run stays up and reads every 5 minutes itself, on
 // the clock (:02, :07, …), for CHECK_MINUTES (default: one reading and exit).
-const EVERY = 5 * 60e3, OFFSET = 2 * 60e3;
+//
+// ChargePoint (Cloudflare) refuses some of GitHub's machines outright: every reading from that
+// machine gets HTTP 403, while the next machine is fine. Before, such a run kept trying for its
+// whole ~5¾ hours (6 of ~40 runs in Dec 2026, once two in a row: 11 hours with no readings, and
+// cars that came and went in the hole looked like one car staying all day). So after BLOCKED_AFTER
+// refusals in a row (~10 minutes) the run ends early and says so (blocked=1 in GITHUB_OUTPUT);
+// the workflow then starts the next run, on a fresh machine, at once.
+const EVERY = 5 * 60e3, OFFSET = 2 * 60e3, BLOCKED_AFTER = 3;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const until = Date.now() + Number(process.env.CHECK_MINUTES || 0) * 60e3;
-  await checkOnce();
+  let refused = 0;
   for (;;) {
+    refused = (await checkOnce()) === "blocked" ? refused + 1 : 0;
+    if (refused >= BLOCKED_AFTER) {
+      console.log(`ChargePoint refused this machine ${refused} times in a row; ending so a fresh machine takes over.`);
+      if (process.env.GITHUB_OUTPUT) (await import("node:fs")).appendFileSync(process.env.GITHUB_OUTPUT, "blocked=1\n");
+      break;
+    }
     const next = Math.floor((Date.now() - OFFSET) / EVERY) * EVERY + EVERY + OFFSET;
     if (next > until) break;
     await sleep(next - Date.now());
-    await checkOnce();
   }
 }

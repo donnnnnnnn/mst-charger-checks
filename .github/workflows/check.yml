@@ -6,12 +6,21 @@
 # stays up for ~5¾ hours reading every 5 minutes, then starts the next run itself. The hourly
 # schedule is only a backstop that restarts the chain if it ever breaks. The concurrency group
 # keeps it to one run at a time (an extra start just waits, or replaces the waiting one).
+#
+# ChargePoint refuses some GitHub machines (HTTP 403 on every reading). check.mjs notices within
+# ~10 minutes and ends the run (blocked=1); the next run then starts at once on a fresh machine.
+# After 6 refused machines in a row it stops restarting itself and leaves it to the hourly
+# schedule, so it can't spin forever if ChargePoint ever refuses all of GitHub.
 # To stop the checks: Actions → check → ⋯ → Disable workflow.
 name: check
 on:
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
+    inputs:
+      refused_runs:
+        description: "Runs in a row that ChargePoint refused (set by the previous run; leave at 0)"
+        default: "0"
 permissions:
   contents: write   # only for the monthly keep-alive below
   id-token: write   # the app checks this run's signed token
@@ -28,6 +37,7 @@ jobs:
         run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: Read the ports every 5 minutes and send them to the app
+        id: read
         env:
           CHECK_MINUTES: "340"
         run: node check.mjs
@@ -37,9 +47,20 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          BLOCKED: ${{ steps.read.outputs.blocked }}
+          REFUSED: ${{ inputs.refused_runs }}
         run: |
-          if [ $(( $(date +%s) - STARTED )) -ge 1200 ]; then
-            gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main || gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main
+          case "$REFUSED" in ''|*[!0-9]*) REFUSED=0 ;; esac
+          next() { gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main -f refused_runs="$1" || gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main -f refused_runs="$1"; }
+          if [ "$BLOCKED" = "1" ]; then
+            if [ "$REFUSED" -lt 5 ]; then
+              echo "ChargePoint refused this machine; starting a fresh run now."
+              next $(( REFUSED + 1 ))
+            else
+              echo "ChargePoint refused 6 machines in a row; leaving the restart to the hourly schedule."
+            fi
+          elif [ $(( $(date +%s) - STARTED )) -ge 1200 ]; then
+            next 0
           else
             echo "Ran under 20 minutes; leaving the restart to the hourly schedule."
           fi
